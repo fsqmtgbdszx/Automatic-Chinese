@@ -1,0 +1,296 @@
+// ==UserScript==
+// @name         i-learner 全題型自動填寫並提交
+// @match        https://chinese.i-learner.com.hk/chinese/*
+// @grant        unsafeWindow
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  const AUTO_SUBMIT = true; //
+  const DELAY_FILL_MS = 800;
+  const DELAY_SUBMIT_MS = 600;
+
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+  function shuffle(arr) {
+    const copy = [...arr];
+    for (let i = copy.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [copy[i], copy[j]] = [copy[j], copy[i]];
+    }
+    return copy;
+  }
+
+  function getAttemptKey() {
+    const params = new URLSearchParams(location.search);
+    const aid = document.querySelector('input[name="articleid"]')?.value || params.get('artid') || '';
+    const sid = document.querySelector('input[name="seqid"]')?.value || params.get('part') || '';
+    const pageQid = (typeof unsafeWindow !== 'undefined' && unsafeWindow.qid != null)
+      ? String(unsafeWindow.qid)
+      : '';
+    const qid = document.querySelector('input[name="index_question_id"]')?.value || pageQid;
+
+    const formId = document.querySelector('#frm_ex_exercise_changesequence')
+      ? 'seq'
+      : document.querySelector('#frm_ex_exercise_matchdragdrop')
+        ? 'mdd'
+        : document.querySelector('#matchingdiv')
+          ? 'match'
+          : 'std';
+
+    return `ilearner_done_${location.pathname}_${formId}_${aid}_${sid}_${qid}`;
+  }
+
+  function fillRadiosRandomly() {
+    const radios = [...document.querySelectorAll('input[type="radio"]')];
+    if (radios.length === 0) return false;
+
+    const groups = new Map();
+    for (const r of radios) {
+      if (r.disabled) continue;
+      if (!groups.has(r.name)) groups.set(r.name, []);
+      groups.get(r.name).push(r);
+    }
+
+    for (const [, opts] of groups) {
+      const chosen = opts[Math.floor(Math.random() * opts.length)];
+      const label = chosen.id ? document.querySelector(`label[for="${CSS.escape(chosen.id)}"]`) : null;
+      if (label) {
+        label.click();
+      } else {
+        chosen.checked = true;
+        chosen.click();
+        chosen.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+    }
+    return true;
+  }
+
+  function fillSelectsRandomly() {
+    const selects = [...document.querySelectorAll('select')];
+    if (selects.length === 0) return false;
+
+    for (const sel of selects) {
+      if (sel.disabled || sel.options.length <= 1) continue;
+      const idx = 1 + Math.floor(Math.random() * (sel.options.length - 1));
+      sel.selectedIndex = idx;
+      sel.value = sel.options[idx].value;
+      sel.dispatchEvent(new Event('input', { bubbles: true }));
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    return true;
+  }
+
+  function fillTextInputsRandomly() {
+    const inputs = [...document.querySelectorAll('input[type="text"], input:not([type])')];
+    let filled = 0;
+
+    for (const el of inputs) {
+      const r = el.getBoundingClientRect();
+      if (el.disabled || el.readOnly || r.width === 0 || r.height === 0) continue;
+      const maxLen = el.maxLength > 0 ? Math.min(el.maxLength, 3) : 2;
+      el.focus();
+      el.value = '測試'.repeat(maxLen).slice(0, maxLen);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      el.dispatchEvent(new Event('blur', { bubbles: true }));
+      filled++;
+    }
+    return filled > 0;
+  }
+
+  function fillSequenceForm(form) {
+    const reserved = new Set(['articleid', 'seqid', 'istw', 'seq_completed', 'answered_order', 'checkers']);
+    const qInputs = [...form.querySelectorAll('input[type="hidden"][name^="question"]')].filter(
+      el => !reserved.has((el.name || '').toLowerCase())
+    );
+    if (qInputs.length === 0) return false;
+
+    const vals = shuffle(Array.from({ length: qInputs.length }, (_, i) => String(i + 1)));
+
+    qInputs.forEach((el, i) => {
+      el.value = vals[i];
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+
+    // 視覺上也順便打亂排序項目
+    const seqItems = [...document.querySelectorAll('div.seq_items')];
+    if (seqItems.length >= 2) {
+      const parent = seqItems[0].parentElement;
+      shuffle(seqItems).forEach(el => parent.appendChild(el));
+    }
+
+    const seqCompleted = document.querySelector('#seq_completed');
+    if (seqCompleted) seqCompleted.value = 'yes';
+
+    return true;
+  }
+
+  function fillMatchDragDropForm(form) {
+    const reserved = new Set(['articleid', 'seqid', 'istw', 'seq_completed', 'answered_order', 'checkers']);
+    const qInputs = [...form.querySelectorAll('input[type="hidden"][name^="question"]')].filter(
+      el => !reserved.has((el.name || '').toLowerCase())
+    );
+    if (qInputs.length === 0) return false;
+
+    const vals = shuffle(Array.from({ length: qInputs.length }, (_, i) => String(i + 1)));
+
+    const filledMap = {};
+    qInputs.forEach((el, i) => {
+      el.value = vals[i];
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      filledMap[el.name] = el.value;
+    });
+
+    console.log('[i-learner] 拖動連線題填入值:', filledMap);
+    return true;
+  }
+
+  async function fillMatchingDiv(container) {
+    const byNum = (a, b) =>
+      (parseInt(a.id.replace(/\D+/g, ''), 10) || 0) -
+      (parseInt(b.id.replace(/\D+/g, ''), 10) || 0);
+
+    const lefts = [...container.querySelectorAll('div[id^="left"].clickable')].sort(byNum);
+    const rights = [...container.querySelectorAll('div[id^="right"].clickable')].sort(byNum);
+
+    if (lefts.length === 0 || rights.length === 0) return false;
+
+    const shuffledRights = shuffle(rights);
+    const pairCount = Math.min(lefts.length, shuffledRights.length);
+    const pairs = [];
+
+    for (let i = 0; i < pairCount; i++) {
+      lefts[i].scrollIntoView({ block: 'center', behavior: 'instant' });
+      lefts[i].click();
+      await sleep(80);
+      shuffledRights[i].click();
+      await sleep(100);
+      pairs.push(`${lefts[i].id} -> ${shuffledRights[i].id}`);
+    }
+
+    const drawnCount = [...container.querySelectorAll('div[id^="Linesdiv"]')]
+      .filter(el => el.innerHTML.trim() !== '').length;
+    console.log('[i-learner] 新版配對題已點擊配對:', pairs, 'Linesdiv 有內容數:', drawnCount);
+    return true;
+  }
+
+  function runPageScript(code) {
+    const s = document.createElement('script');
+    s.textContent = code;
+    (document.body || document.documentElement).appendChild(s);
+    s.remove();
+  }
+
+  function submitSequenceForm() {
+    runPageScript(`
+      if (typeof xajax !== "undefined" && typeof xajax_check_answer_changesequence === "function") {
+        xajax_check_answer_changesequence(xajax.getFormValues("frm_ex_exercise_changesequence"), 1);
+        if (typeof display_listening_text === "function") display_listening_text();
+        if (typeof ex_completed !== "undefined") ex_completed = true;
+      } else if (typeof checkAnswer === "function") {
+        checkAnswer();
+      }
+    `);
+  }
+
+  function submitMatchDragDropForm() {
+    runPageScript(`
+      if (typeof xajax !== "undefined" && typeof xajax_check_answer_matchdragdrop === "function") {
+        xajax_check_answer_matchdragdrop(xajax.getFormValues("frm_ex_exercise_matchdragdrop"));
+      } else if (typeof checkAnswer === "function") {
+        checkAnswer();
+      }
+    `);
+  }
+
+  function submitMatchingDiv() {
+    const candidates = [
+      ...document.querySelectorAll('.submitbuttonclass'),
+      ...document.querySelectorAll('#submit_btn1 button, #submit_btn1 input, #submit_btn1 a, #submit_btn1')
+    ];
+    const btn = candidates.find(el => {
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    });
+
+    if (btn) {
+      btn.scrollIntoView({ block: 'center', behavior: 'instant' });
+      btn.click();
+      console.log('[i-learner] 已點擊新版配對題提交按鈕:', btn);
+      return true;
+    }
+
+    console.warn('[i-learner] 找不到新版配對題提交按鈕 (.submitbuttonclass)');
+    return false;
+  }
+
+  function submitStandardForm() {
+    const btn = [...document.querySelectorAll('div.submit_button, div.checking')].find(el => {
+      const r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    });
+
+    if (btn) {
+      btn.scrollIntoView({ block: 'center', behavior: 'instant' });
+      btn.click();
+      return;
+    }
+
+    if (typeof unsafeWindow !== 'undefined' && typeof unsafeWindow.checkAnswer === 'function') {
+      unsafeWindow.checkAnswer();
+      return;
+    }
+    runPageScript('if (typeof checkAnswer === "function") checkAnswer();');
+  }
+
+  const key = getAttemptKey();
+  if (sessionStorage.getItem(key)) return;
+
+  setTimeout(async () => {
+    const seqForm = document.querySelector('#frm_ex_exercise_changesequence');
+    if (seqForm) {
+      const ok = fillSequenceForm(seqForm);
+      console.log('[i-learner] 排序題已填入:', ok);
+      if (!ok || !AUTO_SUBMIT) return;
+
+      sessionStorage.setItem(key, '1');
+      setTimeout(submitSequenceForm, DELAY_SUBMIT_MS);
+      return;
+    }
+
+    const mddForm = document.querySelector('#frm_ex_exercise_matchdragdrop');
+    if (mddForm) {
+      const ok = fillMatchDragDropForm(mddForm);
+      console.log('[i-learner] 拖動連線題已填入:', ok);
+      if (!ok || !AUTO_SUBMIT) return;
+
+      sessionStorage.setItem(key, '1');
+      setTimeout(submitMatchDragDropForm, DELAY_SUBMIT_MS);
+      return;
+    }
+
+    const matchingDiv = document.querySelector('#matchingdiv');
+    if (matchingDiv) {
+      const ok = await fillMatchingDiv(matchingDiv);
+      console.log('[i-learner] 新版配對題處理完成:', ok);
+      if (!ok || !AUTO_SUBMIT) return;
+
+      sessionStorage.setItem(key, '1');
+      setTimeout(submitMatchingDiv, DELAY_SUBMIT_MS);
+      return;
+    }
+
+    const filledRadio = fillRadiosRandomly();
+    const filledSelect = fillSelectsRandomly();
+    const filledText = fillTextInputsRandomly();
+    console.log('[i-learner] 一般題已填入:', { filledRadio, filledSelect, filledText });
+
+    if (!filledRadio && !filledSelect && !filledText) return;
+    if (!AUTO_SUBMIT) return;
+
+    sessionStorage.setItem(key, '1');
+    setTimeout(submitStandardForm, DELAY_SUBMIT_MS);
+  }, DELAY_FILL_MS);
+})();
